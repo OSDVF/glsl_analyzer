@@ -70,7 +70,7 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, state: *State, args: cli.Ar
             var stderr_buffer: [4096]u8 = undefined;
             var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
             for (diagnostics.items) |diagnostic| {
-                const position = diagnostic.position(source);
+                const position = diagnostic.span.position(source);
                 try stderr_writer.interface.print(
                     "{s}:{}:{}: {s}\n",
                     .{ path, position.line + 1, position.character + 1, diagnostic.message },
