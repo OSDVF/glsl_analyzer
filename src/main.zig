@@ -18,34 +18,28 @@ pub const std_options: std.Options = .{
     .log_level = .debug,
 };
 
-fn enableDevelopmentMode(stderr_target: []const u8) !void {
-    if (builtin.os.tag == .linux) {
+fn enableDevelopmentMode(io: std.Io, stderr_target: []const u8) !void {
+    if (builtin.target.os.tag == .linux) {
         // redirect stderr to the build root
-        const new_stderr = try std.posix.open(
-            stderr_target,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-            0o644,
-        );
-        try std.posix.dup2(new_stderr, std.posix.STDERR_FILENO);
-        std.posix.close(new_stderr);
+        const new_stderr = try std.Io.Dir.cwd().createFile(io, stderr_target, .{ .truncate = true });
+        if (std.c.dup2(new_stderr.handle, 2) == -1) return error.RedirectFailed;
+        new_stderr.close(io);
     } else {
-        std.log.warn("development mode not available on {s}", .{@tagName(builtin.os.tag)});
+        std.log.warn("development mode not available on {s}", .{@tagName(builtin.target.os.tag)});
         return error.UnsupportedPlatform;
     }
 }
 
-pub fn main() !u8 {
-    var gpa = std.heap.GeneralPurposeAllocator(.{ .stack_trace_frames = 8 }).init;
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !u8 {
+    const allocator = init.gpa;
     var state: State = undefined;
-    return run(allocator, &state, try cli.Arguments.parse(allocator));
+    return run(init.io, allocator, &state, try cli.Arguments.parse(init.io, init.minimal.args, allocator));
 }
 
 /// Modified to take arguments in a parameter instead of from the command line and to also support state injection
-pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8 {
+pub fn run(io: std.Io, allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8 {
     if (args.dev_mode) |stderr_target| {
-        if (enableDevelopmentMode(stderr_target)) {
+        if (enableDevelopmentMode(io, stderr_target)) {
             std.debug.print("\x1b[2J", .{}); // clear screen
             std.log.info("entered development mode '{s}'", .{stderr_target});
         } else |err| {
@@ -54,35 +48,39 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
     }
 
     if (args.parse_file) |path| {
-        const source = std.fs.cwd().readFileAlloc(allocator, path, 1 << 30) catch |err| {
+        const source = std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(1 << 30), .of(u8), 0) catch |err| {
             std.log.err("could not open '{s}': {s}", .{ path, @errorName(err) });
             return err;
         };
         defer allocator.free(source);
 
-        var diagnostics = std.ArrayList(parse.Diagnostic).init(allocator);
-        defer diagnostics.deinit();
+        var diagnostics: std.ArrayList(parse.Diagnostic) = .empty;
+        defer diagnostics.deinit(allocator);
 
-        var ignored = std.ArrayList(parse.Token).init(allocator);
-        defer ignored.deinit();
+        var ignored: std.ArrayList(parse.Token) = .empty;
+        defer ignored.deinit(allocator);
 
         var tree = try parse.parse(allocator, source, .{ .diagnostics = &diagnostics, .ignored = &ignored });
         defer tree.deinit(allocator);
 
         if (args.print_ast) {
-            var buffered_stdout = std.io.bufferedWriter(std.io.getStdOut().writer());
-            try buffered_stdout.writer().print("{}", .{tree.format(source)});
-            try buffered_stdout.flush();
+            var stdout_buffer: [4096]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+            try stdout_writer.interface.print("{}", .{tree.format(source)});
+            try stdout_writer.interface.flush();
         }
 
         if (diagnostics.items.len != 0) {
+            var stderr_buffer: [4096]u8 = undefined;
+            var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
             for (diagnostics.items) |diagnostic| {
                 const position = diagnostic.span.position(source);
-                try std.io.getStdErr().writer().print(
+                try stderr_writer.interface.print(
                     "{s}:{}:{}: {s}\n",
                     .{ path, position.line + 1, position.character + 1, diagnostic.message },
                 );
             }
+            try stderr_writer.interface.flush();
             return 1;
         }
 
@@ -91,48 +89,59 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
 
     var channel: Channel = switch (args.channel) {
         .stdio => .{ .stdio = .{
-            .stdout = std.io.getStdOut(),
-            .stdin = std.io.getStdIn(),
+            .stdout = std.Io.File.stdout(),
+            .stdin = std.Io.File.stdin(),
         } },
         .socket => |port| blk: {
-            if (builtin.os.tag == .wasi) {
+            if (builtin.target.os.tag == .wasi) {
                 return error.UnsupportedPlatform;
             }
 
-            const address = try std.net.Address.parseIp("127.0.0.1", port);
+            const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", port);
 
-            var server = try address.listen(.{});
-            defer server.deinit();
+            var server = try address.listen(io, .{});
+            defer server.deinit(io);
 
-            const connection = try server.accept();
-            std.log.info("incoming connection from {}", .{connection.address});
-            break :blk .{ .socket = connection.stream };
+            const connection = try server.accept(io);
+            std.log.info("incoming connection from {}", .{connection.socket.address});
+            break :blk .{ .socket = connection };
         },
-        .ws => |_| //TODO unify the logic for websocket and other channel types
+        .ws => //TODO unify the logic for websocket and other channel types
         if (build_options.has_websocket) .{ .websocket = null } else {
             std.log.err("Websocket support not built in", .{});
             return 2;
         },
     };
-    defer channel.close();
+    defer channel.close(io);
 
-    var buffered_writer = std.io.bufferedWriter(channel.writer());
+    var writer_buffer: [4096]u8 = undefined;
+    var channel_writer = ChannelWriter{
+        .channel = &channel,
+        .io = io,
+        .writer = .{ .vtable = &ChannelWriter.vtable, .buffer = &writer_buffer },
+    };
     state.* = State{
         .allocator = allocator,
-        .channel = &buffered_writer,
-        .workspace = try Workspace.init(allocator, args.scheme),
+        .channel = &channel,
+        .channel_writer = &channel_writer.writer,
+        .workspace = try Workspace.init(io, allocator, args.scheme),
         .allow_reinit = args.allow_reinit,
     };
     defer state.deinit();
     if (channel != .websocket) {
-        var buffered_reader = std.io.bufferedReader(channel.reader());
-        const reader = buffered_reader.reader();
+        var reader_buffer: [4096]u8 = undefined;
+        var channel_reader = ChannelReader{
+            .channel = &channel,
+            .io = io,
+            .reader = .{ .vtable = &ChannelReader.vtable, .buffer = &reader_buffer, .seek = 0, .end = 0 },
+        };
+        const reader = &channel_reader.reader;
 
         var header_buffer: [1024]u8 = undefined;
-        var header_stream = std.io.fixedBufferStream(&header_buffer);
+        var header_stream = std.Io.Writer.fixed(&header_buffer);
 
-        var content_buffer = std.ArrayList(u8).init(allocator);
-        defer content_buffer.deinit();
+        var content_buffer: std.ArrayList(u8) = .empty;
+        defer content_buffer.deinit(allocator);
 
         var parse_arena = std.heap.ArenaAllocator.init(allocator);
         defer parse_arena.deinit();
@@ -144,23 +153,25 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
 
             // read headers
             const headers = blk: {
-                header_stream.reset();
-                while (!std.mem.endsWith(u8, header_buffer[0..header_stream.pos], "\r\n\r\n")) {
-                    reader.streamUntilDelimiter(header_stream.writer(), '\n', null) catch |err| {
+                header_stream.end = 0;
+                while (!std.mem.endsWith(u8, header_buffer[0..header_stream.end], "\r\n\r\n")) {
+                    _ = reader.streamDelimiter(&header_stream, '\n') catch |err| {
                         if (err == error.EndOfStream) break :outer;
                         return err;
                     };
-                    _ = try header_stream.write("\n");
+                    try header_stream.writeByte('\n');
                 }
-                break :blk try parseHeaders(header_buffer[0..header_stream.pos]);
+                break :blk try parseHeaders(header_buffer[0..header_stream.end]);
             };
 
             // read content
             const contents = blk: {
                 if (headers.content_length > max_content_length) return error.MessageTooLong;
-                try content_buffer.resize(headers.content_length);
-                const actual_length = try reader.readAll(content_buffer.items);
-                if (actual_length < headers.content_length) return error.UnexpectedEof;
+                try content_buffer.resize(allocator, headers.content_length);
+                _ = reader.readSliceAll(content_buffer.items) catch |err| switch (err) {
+                    error.EndOfStream => return error.UnexpectedEof,
+                    else => return err,
+                };
                 break :blk content_buffer.items;
             };
 
@@ -195,7 +206,7 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
             parse_arena: std.heap.ArenaAllocator,
             state: *State,
 
-            pub fn init(_: websocket.Handshake, conn: *websocket.Conn, context: struct { *State, *Channel }) !@This() {
+            pub fn init(_: *websocket.Handshake, conn: *websocket.Conn, context: struct { *State, *Channel }) !@This() {
                 context[1].websocket = conn;
                 return @This(){
                     .conn = conn,
@@ -241,7 +252,7 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
             pub fn clientClose(self: *@This(), _: anytype) !void {
                 self.parse_arena.deinit();
             }
-        }).init(allocator, websocket.Config{ .port = args.channel.ws });
+        }).init(io, allocator, websocket.Config{ .port = args.channel.ws });
 
         try server.listen(.{ state, &channel });
         // NOTE: websocket server will run until the main thread is killed or the connection is closed (the threads are detached)
@@ -252,11 +263,11 @@ pub fn run(allocator: std.mem.Allocator, state: *State, args: cli.Arguments) !u8
 }
 
 fn logJsonError(err: []const u8, diagnostics: std.json.Diagnostics, bytes: []const u8) void {
-    std.log.err("{}:{}: {s}: '{'}'", .{
+    std.log.err("{}:{}: {s}: \"{}\"", .{
         diagnostics.getLine(),
         diagnostics.getColumn(),
         err,
-        std.zig.fmtEscapes(util.getJsonErrorContext(diagnostics, bytes)),
+        std.zig.fmtString(util.getJsonErrorContext(diagnostics, bytes)),
     });
 }
 
@@ -271,7 +282,7 @@ fn parseHeaders(bytes: []const u8) !HeaderValues {
 
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trimRight(u8, line, &std.ascii.whitespace);
+        const trimmed = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
         if (trimmed.len == 0) continue;
 
         const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return error.InvalidHeader;
@@ -294,61 +305,113 @@ fn parseHeaders(bytes: []const u8) !HeaderValues {
 
 pub const Channel = union(enum) {
     stdio: struct {
-        stdin: std.fs.File,
-        stdout: std.fs.File,
+        stdin: std.Io.File,
+        stdout: std.Io.File,
     },
-    socket: std.net.Stream,
+    socket: std.Io.net.Stream,
     websocket: if (build_options.has_websocket) ?*websocket.Conn else void,
 
-    pub fn close(self: *Channel) void {
+    pub fn close(self: *Channel, io: std.Io) void {
         switch (self.*) {
             .stdio => {},
-            .socket => |stream| stream.close(),
+            .socket => |stream| stream.close(io),
             .websocket => |conn| if (build_options.has_websocket) if (conn) |c| c.close(.{}) catch {} else std.log.warn("attempted to close a null websocket connection", .{}) else unreachable,
         }
     }
 
-    pub const Reader = std.io.Reader(*Channel, ReadError, read);
-    pub const ReadError = std.fs.File.ReadError || std.net.Stream.ReadError;
+    pub const WriteError = error{WriteFailed};
 
-    pub fn read(self: *Channel, buffer: []u8) ReadError!usize {
+    fn writeAll(self: *Channel, io: std.Io, bytes: []const u8) WriteError!void {
         switch (self.*) {
-            .stdio => |stdio| return stdio.stdin.read(buffer),
-            .socket => |stream| return stream.read(buffer),
-            .websocket => |conn| if (build_options.has_websocket) if (conn) |c| return c.stream.read(buffer) else {
+            .stdio => |stdio| stdio.stdout.writeStreamingAll(io, bytes) catch return error.WriteFailed,
+            .socket => |stream| {
+                var w = stream.writer(io, &.{});
+                w.interface.writeAll(bytes) catch return error.WriteFailed;
+                w.interface.flush() catch return error.WriteFailed;
+            },
+            .websocket => |conn| if (build_options.has_websocket) if (conn) |c|
+                c.write(bytes) catch return error.WriteFailed
+            else {
+                std.log.warn("attempted to write to a null websocket connection", .{});
+            } else unreachable,
+        }
+    }
+
+    pub const ReadError = error{ReadFailed};
+
+    fn readSome(self: *Channel, io: std.Io, buffer: []u8) ReadError!usize {
+        switch (self.*) {
+            .stdio => |stdio| return stdio.stdin.readStreaming(io, &.{buffer}) catch return error.ReadFailed,
+            .socket => |stream| {
+                var bufs = [1][]u8{buffer};
+                return stream.read(io, &bufs) catch return error.ReadFailed;
+            },
+            .websocket => |conn| if (build_options.has_websocket) if (conn) |c| {
+                var bufs = [1][]u8{buffer};
+                return c.stream.read(io, &bufs) catch return error.ReadFailed;
+            } else {
                 std.log.warn("attempted to read from a null websocket connection", .{});
                 return 0;
             } else unreachable,
         }
     }
+};
 
-    pub fn reader(self: *Channel) Reader {
-        return .{ .context = self };
-    }
+/// Buffered writer interface over `Channel`.
+const ChannelWriter = struct {
+    channel: *Channel,
+    io: std.Io,
+    writer: std.Io.Writer,
 
-    pub const Writer = std.io.Writer(*Channel, WriteError, write);
-    pub const WriteError = std.fs.File.WriteError || std.net.Stream.WriteError || (if (build_options.has_websocket) websocket.server.Conn.Writer.Error else error{});
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
 
-    pub fn write(self: *Channel, bytes: []const u8) WriteError!usize {
-        switch (self.*) {
-            .stdio => |stdio| return stdio.stdout.write(bytes),
-            .socket => |stream| return stream.write(bytes),
-            .websocket => |conn| if (build_options.has_websocket) if (conn) |c| return c.stream.write(bytes) else {
-                std.log.warn("attempted to write to a null websocket connection", .{});
-                return 0;
-            } else unreachable,
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *ChannelWriter = @fieldParentPtr("writer", w);
+        if (w.end > 0) {
+            self.channel.writeAll(self.io, w.buffer[0..w.end]) catch return error.WriteFailed;
+            w.end = 0;
         }
+        var total: usize = 0;
+        if (data.len > 0) {
+            for (data[0 .. data.len - 1]) |bytes| {
+                self.channel.writeAll(self.io, bytes) catch return error.WriteFailed;
+                total += bytes.len;
+            }
+            const last = data[data.len - 1];
+            var i: usize = 0;
+            while (i < splat) : (i += 1) {
+                self.channel.writeAll(self.io, last) catch return error.WriteFailed;
+                total += last.len;
+            }
+        }
+        return total;
     }
+};
 
-    pub fn writer(self: *Channel) Writer {
-        return .{ .context = self };
+/// Buffered reader interface over `Channel`.
+const ChannelReader = struct {
+    channel: *Channel,
+    io: std.Io,
+    reader: std.Io.Reader,
+
+    const vtable: std.Io.Reader.VTable = .{ .stream = stream };
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ChannelReader = @fieldParentPtr("reader", r);
+        var buffer: [4096]u8 = undefined;
+        const dest = limit.slice(&buffer);
+        if (dest.len == 0) return 0;
+        const n = self.channel.readSome(self.io, dest) catch return error.ReadFailed;
+        try w.writeAll(dest[0..n]);
+        return n;
     }
 };
 
 pub const State = struct {
     allocator: std.mem.Allocator,
 
-    channel: *std.io.BufferedWriter(4096, Channel.Writer),
+    channel: *Channel,
+    channel_writer: *std.Io.Writer,
     running: bool = true,
     initialized: bool = false,
     allow_reinit: bool = false,
@@ -361,7 +424,7 @@ pub const State = struct {
 
     pub fn stop(self: *State) void {
         self.running = false;
-        switch (self.channel.unbuffered_writer.context.*) {
+        switch (self.channel.*) {
             .websocket => |conn| if (build_options.has_websocket) {
                 if (conn) |c| {
                     c.close(.{ .code = 1001, .reason = "server shutting down" }) catch |err| {
@@ -391,7 +454,7 @@ pub const State = struct {
                 .message = "invalid jsonrpc version",
             });
 
-        std.log.debug("method: '{'}'", .{std.zig.fmtEscapes(request.method)});
+        std.log.debug("method: \"{}\"", .{std.zig.fmtString(request.method)});
 
         if (!self.initialized and !std.mem.eql(u8, request.method, "initialize") and !self.allow_reinit)
             return self.fail(request.id, .{
@@ -412,34 +475,31 @@ pub const State = struct {
         }
     }
 
-    const SendError = Channel.WriteError;
+    const SendError = error{ WriteFailed, SystemResources };
 
     fn sendResponse(self: *State, response: *const Response) SendError!void {
-        const format_options = std.json.StringifyOptions{
+        const format_options = std.json.Stringify.Options{
             .emit_null_optional_fields = false,
         };
 
-        // get the size of the encoded messageúú´
-        var counting = std.io.countingWriter(std.io.null_writer);
-        try std.json.stringify(response, format_options, counting.writer());
-        const content_length = counting.bytes_written;
-
         // send the message to the client
-        switch (self.channel.unbuffered_writer.context.*) {
+        switch (self.channel.*) {
             .websocket => |conn| if (build_options.has_websocket) {
                 if (conn) |c| {
-                    const str = std.json.stringifyAlloc(self.allocator, response, format_options) catch return SendError.SystemResources;
+                    const str = std.json.Stringify.valueAlloc(self.allocator, response, format_options) catch return SendError.SystemResources;
                     defer self.allocator.free(str);
-                    c.write(str) catch return SendError.Unexpected; //TODO something more specific
+                    c.write(str) catch return SendError.WriteFailed; //TODO something more specific
                 } else {
                     std.log.warn("attempted to write to a null websocket connection", .{});
                 }
             } else unreachable,
             else => {
-                const writer = self.channel.writer();
-                try writer.print("Content-Length: {}\r\n\r\n", .{content_length});
-                try std.json.stringify(response, format_options, writer);
-                try self.channel.flush();
+                const writer = self.channel_writer;
+                const str = std.json.Stringify.valueAlloc(self.allocator, response, format_options) catch return SendError.SystemResources;
+                defer self.allocator.free(str);
+                writer.print("Content-Length: {}\r\n\r\n", .{str.len}) catch return SendError.WriteFailed;
+                writer.writeAll(str) catch return SendError.WriteFailed;
+                writer.flush() catch return SendError.WriteFailed;
             },
         }
     }
@@ -454,7 +514,7 @@ pub const State = struct {
     }
 
     pub fn success(self: *State, id: Request.Id, data: anytype) !void {
-        const bytes = try std.json.stringifyAlloc(self.allocator, data, .{ .emit_null_optional_fields = false });
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, data, .{ .emit_null_optional_fields = false });
         defer self.allocator.free(bytes);
         try self.sendResponse(&Response{ .id = id, .result = .{ .success = .{ .raw = bytes } } });
     }
@@ -660,8 +720,8 @@ pub const Dispatch = struct {
 
         const document = try getDocumentOrFail(state, request, params.value.textDocument);
 
-        var completions = std.ArrayList(lsp.CompletionItem).init(state.allocator);
-        defer completions.deinit();
+        var completions: std.ArrayList(lsp.CompletionItem) = .empty;
+        defer completions.deinit(state.allocator);
 
         var symbol_arena = std.heap.ArenaAllocator.init(state.allocator);
         defer symbol_arena.deinit();
@@ -696,7 +756,7 @@ pub const Dispatch = struct {
     ) !void {
         var has_fields = false;
 
-        var symbols = std.ArrayList(analysis.Reference).init(arena);
+        var symbols: std.ArrayList(analysis.Reference) = .empty;
 
         if (start_token) |token| {
             try analysis.visibleFields(arena, document, token, &symbols);
@@ -704,7 +764,7 @@ pub const Dispatch = struct {
 
             if (!has_fields) try analysis.visibleSymbols(arena, document, token, &symbols);
 
-            try completions.ensureUnusedCapacity(symbols.items.len);
+            try completions.ensureUnusedCapacity(arena, symbols.items.len);
 
             for (symbols.items) |symbol| {
                 if (options.ignore_current and symbol.document == document and symbol.node == token) {
@@ -724,7 +784,7 @@ pub const Dispatch = struct {
                     break :blk symbol.document.source()[span.start..span.end];
                 } else null;
 
-                try completions.append(.{
+                try completions.append(arena, .{
                     .label = symbol.name(),
                     .labelDetails = .{
                         .description = type_signature,
@@ -748,7 +808,7 @@ pub const Dispatch = struct {
         }
 
         if (!has_fields) {
-            try completions.appendSlice(state.workspace.builtin_completions);
+            try completions.appendSlice(arena, state.workspace.builtin_completions);
         }
     }
 
@@ -777,8 +837,8 @@ pub const Dispatch = struct {
         const token_span = parsed.tree.token(token);
         const token_text = document.source()[token_span.start..token_span.end];
 
-        var completions = std.ArrayList(lsp.CompletionItem).init(state.allocator);
-        defer completions.deinit();
+        var completions: std.ArrayList(lsp.CompletionItem) = .empty;
+        defer completions.deinit(state.allocator);
 
         var symbol_arena = std.heap.ArenaAllocator.init(state.allocator);
         defer symbol_arena.deinit();
@@ -793,54 +853,54 @@ pub const Dispatch = struct {
         );
 
         // group completions by their documentation.
-        var groups = std.StringArrayHashMap(std.ArrayListUnmanaged(*const lsp.CompletionItem))
-            .init(symbol_arena.allocator());
-        defer groups.deinit();
+        const group_allocator = symbol_arena.allocator();
+        var groups: std.array_hash_map.String(std.ArrayListUnmanaged(*const lsp.CompletionItem)) = .empty;
+        defer groups.deinit(group_allocator);
 
         for (completions.items) |*completion| {
             if (!std.mem.eql(u8, completion.label, token_text)) continue;
 
             const documentation_string = if (completion.documentation) |markup| markup.value else "";
 
-            const result = try groups.getOrPut(documentation_string);
-            if (!result.found_existing) result.value_ptr.* = .{};
+            const result = try groups.getOrPut(group_allocator, documentation_string);
+            if (!result.found_existing) result.value_ptr.* = .empty;
             try result.value_ptr.append(symbol_arena.allocator(), completion);
         }
 
-        var text = std.ArrayList(u8).init(symbol_arena.allocator());
+        var text: std.Io.Writer.Allocating = .init(group_allocator);
         defer text.deinit();
 
         for (groups.keys(), groups.values()) |description, group| {
-            if (text.items.len != 0) {
-                try text.appendSlice("\n\n---\n\n");
+            if (text.written().len != 0) {
+                try text.writer.writeAll("\n\n---\n\n");
             }
 
             if (group.items.len != 0) {
-                try text.appendSlice("```glsl\n");
+                try text.writer.writeAll("```glsl\n");
                 for (group.items) |completion| {
                     if (completion.detail) |detail| {
-                        try text.writer().print("{s}\n", .{detail});
+                        try text.writer.print("{s}\n", .{detail});
                     } else {
-                        try text.writer().print("{s}\n", .{completion.label});
+                        try text.writer.print("{s}\n", .{completion.label});
                     }
                 }
-                try text.appendSlice("```\n");
+                try text.writer.writeAll("```\n");
             }
 
             if (description.len != 0) {
-                if (group.items.len != 0) try text.appendSlice("\n");
-                try text.appendSlice(description);
+                if (group.items.len != 0) try text.writer.writeAll("\n");
+                try text.writer.writeAll(description);
             }
         }
 
-        if (text.items.len == 0) {
+        if (text.written().len == 0) {
             return state.success(request.id, null);
         }
 
         try state.success(request.id, .{
             .contents = lsp.MarkupContent{
                 .kind = .markdown,
-                .value = text.items,
+                .value = text.written(),
             },
         });
     }
@@ -861,20 +921,20 @@ pub const Dispatch = struct {
         const document = try state.workspace.getOrLoadDocument(params.value.textDocument);
         const parsed = try document.parseTree();
 
-        var buffer = std.ArrayList(u8).init(state.allocator);
+        var buffer: std.Io.Writer.Allocating = .init(state.allocator);
         defer buffer.deinit();
 
         try @import("format.zig").format(
             parsed.tree,
             document.contents.items,
-            buffer.writer(),
+            &buffer.writer,
             .{ .ignored = parsed.ignored },
         );
 
         try state.success(request.id, .{
             .{
                 .range = document.wholeRange(),
-                .newText = buffer.items,
+                .newText = buffer.written(),
             },
         });
     }
@@ -898,8 +958,8 @@ pub const Dispatch = struct {
             return state.success(request.id, null);
         };
 
-        var references = std.ArrayList(analysis.Reference).init(state.allocator);
-        defer references.deinit();
+        var references: std.ArrayList(analysis.Reference) = .empty;
+        defer references.deinit(state.allocator);
 
         var arena = std.heap.ArenaAllocator.init(state.allocator);
         defer arena.deinit();

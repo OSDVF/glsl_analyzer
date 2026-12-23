@@ -407,34 +407,20 @@ pub const UnaryOperator = TokenSetToSyntax(parse.unary_operators);
 /// Converts a set of token-tags into a syntax extractor
 fn TokenSetToSyntax(comptime set: std.EnumSet(parse.Tag)) type {
     var it = set.iterator();
-    var u_fields: [set.count()]std.builtin.Type.UnionField = undefined;
-    var e_fields: [set.count()]std.builtin.Type.EnumField = undefined;
+    var u_names: [set.count()][:0]const u8 = undefined;
+    var u_types: [set.count()]type = undefined;
+    var e_values: [set.count()]u8 = undefined;
 
     var i = 0;
     while (it.next()) |op| {
-        u_fields[i] = std.builtin.Type.UnionField{
-            .name = @tagName(op),
-            .type = Token(op),
-            .alignment = 0,
-        };
-        e_fields[i] = std.builtin.Type.EnumField{
-            .name = @tagName(op),
-            .value = @intFromEnum(op),
-        };
+        u_names[i] = @tagName(op);
+        u_types[i] = Token(op);
+        e_values[i] = @intFromEnum(op);
         i += 1;
     }
 
-    const u = @Type(.{ .@"union" = std.builtin.Type.Union{
-        .fields = &u_fields,
-        .decls = &.{},
-        .layout = .auto,
-        .tag_type = @Type(.{ .@"enum" = std.builtin.Type.Enum{
-            .fields = &e_fields,
-            .decls = &.{},
-            .is_exhaustive = true,
-            .tag_type = u8,
-        } }),
-    } });
+    const tag_type = @Enum(u8, .exhaustive, &u_names, &e_values);
+    const u = @Union(.auto, tag_type, &u_names, &u_types, &@splat(.{}));
 
     return UnionExtractorWrapper(u);
 }
@@ -468,7 +454,7 @@ pub fn Token(comptime tag: Tag) type {
 }
 
 pub fn Extractor(comptime expected_tag: Tag, comptime T: type) type {
-    const fields = std.meta.fields(T);
+    const fields_info = @typeInfo(T).@"struct";
 
     return struct {
         pub const FieldEnum = std.meta.FieldEnum(T);
@@ -484,22 +470,15 @@ pub fn Extractor(comptime expected_tag: Tag, comptime T: type) type {
             };
         }
 
-        const MatchFields = @Type(.{
-            .@"struct" = .{
-                .layout = .auto,
-                .fields = blk: {
-                    var match_fields: [fields.len]std.builtin.Type.StructField = undefined;
-                    for (&match_fields, fields) |*match_field, field| {
-                        match_field.* = field;
-                        match_field.type = Match(field.type);
-                        match_field.default_value_ptr = &@as(match_field.type, .{});
-                    }
-                    break :blk &match_fields;
-                },
-                .decls = &.{},
-                .is_tuple = false,
-            },
-        });
+        const MatchFields = blk: {
+            var match_types: [fields_info.field_types.len]type = undefined;
+            var match_attrs: [fields_info.field_types.len]std.lang.Type.Struct.FieldAttributes = undefined;
+            for (fields_info.field_types, 0..) |field_type, i| {
+                match_types[i] = Match(field_type);
+                match_attrs[i] = .{ .default_value_ptr = &@as(Match(field_type), .{}) };
+            }
+            break :blk @Struct(.auto, null, fields_info.field_names, &match_types, &match_attrs);
+        };
 
         node: u32,
         matches: MatchFields,
@@ -514,11 +493,11 @@ pub fn Extractor(comptime expected_tag: Tag, comptime T: type) type {
             const children = tree.children(node);
             var current = children.start;
 
-            inline for (fields) |field| {
+            inline for (fields_info.field_names, fields_info.field_types) |field_name, field_type| {
                 while (current < children.end) : (current += 1) {
                     const tag = tree.tag(current);
-                    if (field.type.match(tree, current)) |result| {
-                        @field(matches, field.name) = .{
+                    if (field_type.match(tree, current)) |result| {
+                        @field(matches, field_name) = .{
                             .node_offset = @intCast(current - children.start),
                             .result = result,
                         };
@@ -540,11 +519,11 @@ pub fn Extractor(comptime expected_tag: Tag, comptime T: type) type {
             return tree.children(self.node).start + node_offset;
         }
 
-        pub fn get(self: @This(), comptime field: FieldEnum, tree: Tree) ?std.meta.FieldType(T, field) {
+        pub fn get(self: @This(), comptime field: FieldEnum, tree: Tree) ?@FieldType(T, @tagName(field)) {
             const field_match = @field(self.matches, @tagName(field));
             const node_offset = field_match.node_offset orelse return null;
             const node = tree.children(self.node).start + node_offset;
-            return std.meta.FieldType(T, field).extract(tree, node, field_match.result);
+            return @FieldType(T, @tagName(field)).extract(tree, node, field_match.result);
         }
     };
 }
@@ -635,55 +614,40 @@ pub fn ListIterator(comptime Item: type) type {
 }
 
 pub fn UnionExtractorMixin(comptime Self: type) type {
-    const fields = std.meta.fields(Self);
+    const fields_info = @typeInfo(Self).@"union";
 
     return struct {
         pub const extractor = ExtractorMixin(Self);
 
-        const MatchUnion = @Type(.{
-            .@"union" = .{
-                .layout = .auto,
-                .fields = blk: {
-                    var match_fields: [fields.len]std.builtin.Type.UnionField = undefined;
-
-                    for (&match_fields, fields) |*match_field, field| {
-                        match_field.* = .{
-                            .name = field.name,
-                            .type = MatchResult(field.type),
-                            .alignment = 0,
-                        };
-                    }
-
-                    break :blk &match_fields;
-                },
-                .tag_type = std.meta.Tag(Self),
-                .decls = &.{},
-            },
-        });
+        const MatchUnion = blk: {
+            var match_types: [fields_info.field_types.len]type = undefined;
+            for (fields_info.field_types, 0..) |field_type, i| match_types[i] = MatchResult(field_type);
+            break :blk @Union(.auto, std.meta.Tag(Self), fields_info.field_names, &match_types, &@splat(.{}));
+        };
 
         pub fn match(tree: Tree, node: u32) ?MatchUnion {
-            inline for (fields) |field| {
-                if (field.type.match(tree, node)) |value| {
-                    return @unionInit(MatchUnion, field.name, value);
+            inline for (fields_info.field_names, fields_info.field_types) |field_name, field_type| {
+                if (field_type.match(tree, node)) |value| {
+                    return @unionInit(MatchUnion, field_name, value);
                 }
             }
             return null;
         }
 
         pub fn extract(tree: Tree, node: u32, result: MatchUnion) Self {
-            if (fields.len == 0) return undefined;
+            if (fields_info.field_types.len == 0) return undefined;
 
-            switch (std.meta.activeTag(result)) {
-                inline else => |res| {
-                    const name = @tagName(res);
-                    const Inner = @TypeOf(@field(@as(Self, undefined), name));
-                    return @unionInit(Self, name, Inner.extract(tree, node, @field(result, name)));
+            switch (result) {
+                inline else => |payload, tag| {
+                    const name = @tagName(tag);
+                    const Inner = @FieldType(Self, name);
+                    return @unionInit(Self, name, Inner.extract(tree, node, payload));
                 },
             }
         }
 
         pub fn getNode(self: Self) u32 {
-            if (fields.len == 0) return undefined;
+            if (fields_info.field_types.len == 0) return undefined;
             switch (self) {
                 inline else => |value| {
                     if (@hasField(@TypeOf(value), "node")) return value.node;
@@ -695,57 +659,42 @@ pub fn UnionExtractorMixin(comptime Self: type) type {
 }
 
 pub fn UnionExtractorWrapper(comptime Self: type) type {
-    const fields = std.meta.fields(Self);
+    const fields_info = @typeInfo(Self).@"union";
 
     return struct {
         pub const extractor = ExtractorMixin(Self);
 
         inner: Self,
 
-        const MatchUnion = @Type(.{
-            .@"union" = .{
-                .layout = .auto,
-                .fields = blk: {
-                    var match_fields: [fields.len]std.builtin.Type.UnionField = undefined;
-
-                    for (&match_fields, fields) |*match_field, field| {
-                        match_field.* = .{
-                            .name = field.name,
-                            .type = MatchResult(field.type),
-                            .alignment = 0,
-                        };
-                    }
-
-                    break :blk &match_fields;
-                },
-                .tag_type = std.meta.Tag(Self),
-                .decls = &.{},
-            },
-        });
+        const MatchUnion = blk: {
+            var match_types: [fields_info.field_types.len]type = undefined;
+            for (fields_info.field_types, 0..) |field_type, i| match_types[i] = MatchResult(field_type);
+            break :blk @Union(.auto, std.meta.Tag(Self), fields_info.field_names, &match_types, &@splat(.{}));
+        };
 
         pub fn match(tree: Tree, node: u32) ?MatchUnion {
-            inline for (fields) |field| {
-                if (field.type.match(tree, node)) |value| {
-                    return @unionInit(MatchUnion, field.name, value);
+            inline for (fields_info.field_names, fields_info.field_types) |field_name, field_type| {
+                if (field_type.match(tree, node)) |value| {
+                    return @unionInit(MatchUnion, field_name, value);
                 }
             }
             return null;
         }
 
         pub fn extract(tree: Tree, node: u32, result: MatchUnion) @This() {
-            if (fields.len == 0) return undefined;
+            if (fields_info.field_types.len == 0) return undefined;
 
             switch (std.meta.activeTag(result)) {
                 inline else => |res| {
                     const name = @tagName(res);
-                    const Inner = @TypeOf(@field(@as(Self, undefined), name));
+                    const Inner = @FieldType(Self, name);
                     return .{ .inner = @unionInit(Self, name, Inner.extract(tree, node, @field(result, name))) };
                 },
             }
         }
 
         pub fn getNode(self: @This()) u32 {
-            if (fields.len == 0) return undefined;
+            if (fields_info.field_types.len == 0) return undefined;
             switch (self.inner) {
                 inline else => |value| {
                     if (@hasField(@TypeOf(value), "node")) return value.node;
@@ -770,7 +719,7 @@ pub fn Lazy(comptime type_name: []const u8) type {
 
         fn encodeMatchResult(res: Match) [4]u8 {
             switch (@sizeOf(Match)) {
-                0...4 => return std.mem.toBytes(res) ++ [_]u8{0} ** (4 - @sizeOf(Match)),
+                0...4 => return std.mem.toBytes(res) ++ @as([4 - @sizeOf(Match)]u8, @splat(0)),
                 else => return .{ 0, 0, 0, 0 },
             }
         }

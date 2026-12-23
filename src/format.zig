@@ -73,7 +73,7 @@ fn Writer(comptime ChildWriter: type) type {
         }
 
         fn writeLine(self: *Self, line: []const u8) !void {
-            const trimmed = std.mem.trimRight(u8, line, &std.ascii.whitespace);
+            const trimmed = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
             if (trimmed.len == 0) return;
             try self.writeToChildRaw(trimmed);
         }
@@ -135,7 +135,7 @@ fn Writer(comptime ChildWriter: type) type {
                     self.writeSpace();
                 }
             } else {
-                const newline_chars = [_]u8{'\n'} ** 4;
+                const newline_chars: [4]u8 = @splat('\n');
                 try self.writeAll(newline_chars[0..newlines]);
             }
 
@@ -155,7 +155,7 @@ fn Writer(comptime ChildWriter: type) type {
         }
 
         pub fn emitIndent(self: *Self) !void {
-            try self.child_writer.writeByteNTimes(' ', self.indentation * 4);
+            try self.child_writer.splatByteAll(' ', self.indentation * 4);
             if (self.indentation > 0) self.preceded_by_space = true;
         }
 
@@ -678,10 +678,10 @@ fn expectIsFormatted(source: []const u8) !void {
 }
 
 fn expectFormat(source: []const u8, expected: []const u8) !void {
-    var ignored = std.ArrayList(parse.Token).init(std.testing.allocator);
+    var ignored = std.array_list.Managed(parse.Token).init(std.testing.allocator);
     defer ignored.deinit();
 
-    var diagnostics = std.ArrayList(parse.Diagnostic).init(std.testing.allocator);
+    var diagnostics = std.array_list.Managed(parse.Diagnostic).init(std.testing.allocator);
     defer diagnostics.deinit();
 
     var tree = try parse.parse(std.testing.allocator, source, .{
@@ -690,7 +690,7 @@ fn expectFormat(source: []const u8, expected: []const u8) !void {
     });
     defer tree.deinit(std.testing.allocator);
 
-    var buffer = std.ArrayList(u8).init(std.testing.allocator);
+    var buffer = std.array_list.Managed(u8).init(std.testing.allocator);
     defer buffer.deinit();
 
     try format(tree, source, buffer.writer(), .{ .ignored = ignored.items });

@@ -152,25 +152,27 @@ pub const CompleteParseTree = struct {
         var arena = std.heap.ArenaAllocator.init(parent_allocator);
         errdefer arena.deinit();
 
-        var diagnostics = std.ArrayList(parse.Diagnostic).init(arena.allocator());
+        const arena_allocator = arena.allocator();
 
-        var ignored = std.ArrayList(parse.Token).init(parent_allocator);
-        defer ignored.deinit();
+        var diagnostics: std.ArrayList(parse.Diagnostic) = .empty;
 
-        const tree = try parse.parse(arena.allocator(), text, .{
+        var ignored: std.ArrayList(parse.Token) = .empty;
+        defer ignored.deinit(parent_allocator);
+
+        const tree = try parse.parse(arena_allocator, text, .{
             .ignored = &ignored,
             .diagnostics = &diagnostics,
         });
 
-        var extensions = std.ArrayList([]const u8).init(arena.allocator());
-        errdefer extensions.deinit();
+        var extensions: std.ArrayList([]const u8) = .empty;
+        errdefer extensions.deinit(arena_allocator);
 
         for (ignored.items) |token| {
             const line = text[token.start..token.end];
             switch (parse.parsePreprocessorDirective(line) orelse continue) {
                 .extension => |extension| {
                     const name = extension.name;
-                    try extensions.append(line[name.start..name.end]);
+                    try extensions.append(arena_allocator, line[name.start..name.end]);
                 },
                 else => continue,
             }

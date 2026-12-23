@@ -2,6 +2,9 @@ const std = @import("std");
 
 pub const NAME = "glsl_analyzer";
 
+/// The Io implementation used by the CLI helpers. Assigned in `Arguments.parse`.
+var gio: std.Io = undefined;
+
 pub const Arguments = struct {
     allow_reinit: bool = false,
     version: bool = false,
@@ -40,23 +43,32 @@ pub const Arguments = struct {
     ;
 
     fn printHelp() noreturn {
-        std.io.getStdOut().writer().writeAll(usage) catch {};
+        var buffer: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writer(gio, &buffer);
+        out.interface.writeAll(usage) catch {};
+        out.interface.flush() catch {};
         std.process.exit(1);
     }
 
     fn printVersion() noreturn {
-        std.io.getStdOut().writer().writeAll(@import("build_options").version) catch {};
+        var buffer: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writer(gio, &buffer);
+        out.interface.writeAll(@import("build_options").version) catch {};
+        out.interface.flush() catch {};
         std.process.exit(0);
     }
 
     fn fail(comptime fmt: []const u8, args: anytype) noreturn {
-        std.io.getStdErr().writer().writeAll(usage) catch {};
+        var buffer: [4096]u8 = undefined;
+        var err_out = std.Io.File.stderr().writer(gio, &buffer);
+        err_out.interface.writeAll(usage) catch {};
+        err_out.interface.flush() catch {};
         std.log.err(fmt ++ "\n", args);
         std.process.exit(1);
     }
 
     const ValueParser = struct {
-        args: *std.process.ArgIterator,
+        args: *std.process.Args.Iterator,
         option: []const u8,
         value: ?[]const u8,
 
@@ -67,8 +79,9 @@ pub const Arguments = struct {
         }
     };
 
-    pub fn parse(allocator: std.mem.Allocator) !Arguments {
-        var args = try std.process.argsWithAllocator(allocator);
+    pub fn parse(io: std.Io, process_args: std.process.Args, allocator: std.mem.Allocator) !Arguments {
+        gio = io;
+        var args = try process_args.iterateAllocator(allocator);
         defer args.deinit();
         _ = args.skip();
 

@@ -6,7 +6,8 @@ pub const Document = @import("Document.zig");
 
 const Workspace = @This();
 
-allocator: std.mem.Allocator,
+io: std.Io,
+    allocator: std.mem.Allocator,
 arena_state: std.heap.ArenaAllocator.State,
 spec: Spec,
 builtin_completions: []const lsp.CompletionItem,
@@ -15,7 +16,7 @@ scheme: []const u8,
 /// Documents in the workspace, accessed by their path.
 documents: std.StringHashMapUnmanaged(*Document) = .empty,
 
-pub fn init(allocator: std.mem.Allocator, scheme: []const u8) !@This() {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, scheme: []const u8) !@This() {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
@@ -23,6 +24,7 @@ pub fn init(allocator: std.mem.Allocator, scheme: []const u8) !@This() {
     const builtin_completions = try builtinCompletions(arena.allocator(), &spec);
 
     return .{
+        .io = io,
         .allocator = allocator,
         .arena_state = arena.state,
         .spec = spec,
@@ -95,7 +97,7 @@ pub fn getOrLoadDocument(
         errdefer self.documents.removeByPtr(entry.key_ptr);
 
         const max_megabytes = 16;
-        const contents = try std.fs.cwd().readFileAlloc(self.allocator, path, max_megabytes << 20);
+        const contents = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(max_megabytes << 20));
         errdefer self.allocator.free(contents);
 
         const new_document = try self.allocator.create(Document);
@@ -118,14 +120,15 @@ pub fn getOrLoadDocument(
 }
 
 pub fn builtinCompletions(arena: std.mem.Allocator, spec: *const Spec) ![]lsp.CompletionItem {
-    var completions = std.ArrayList(lsp.CompletionItem).init(arena);
+    var completions: std.ArrayList(lsp.CompletionItem) = .empty;
 
     try completions.ensureUnusedCapacity(
+        arena,
         spec.types.len + spec.variables.len + spec.functions.len,
     );
 
     for (spec.types) |typ| {
-        try completions.append(.{
+        try completions.append(arena, .{
             .label = typ.name,
             .kind = .class,
             .documentation = .{
@@ -142,7 +145,7 @@ pub fn builtinCompletions(arena: std.mem.Allocator, spec: *const Spec) ![]lsp.Co
             }
         }
 
-        try completions.append(.{
+        try completions.append(arena, .{
             .label = keyword.name,
             .kind = .keyword,
             .documentation = .{
@@ -157,57 +160,57 @@ pub fn builtinCompletions(arena: std.mem.Allocator, spec: *const Spec) ![]lsp.Co
     }
 
     for (spec.variables) |variable| {
-        var anonymous_signature = std.ArrayList(u8).init(arena);
-        try writeVariableSignature(variable, anonymous_signature.writer(), .{ .names = false });
+        var anonymous_signature: std.Io.Writer.Allocating = .init(arena);
+        try writeVariableSignature(variable, &anonymous_signature.writer, .{ .names = false });
 
-        var named_signature = std.ArrayList(u8).init(arena);
-        try writeVariableSignature(variable, named_signature.writer(), .{ .names = true });
+        var named_signature: std.Io.Writer.Allocating = .init(arena);
+        try writeVariableSignature(variable, &named_signature.writer, .{ .names = true });
 
-        try completions.append(.{
+        try completions.append(arena, .{
             .label = variable.name,
-            .labelDetails = .{ .description = anonymous_signature.items },
-            .detail = named_signature.items,
+            .labelDetails = .{ .description = anonymous_signature.written() },
+            .detail = named_signature.written(),
             .kind = .variable,
             .documentation = try itemDocumentation(arena, variable),
         });
     }
 
     for (spec.functions) |function| {
-        var anonymous_signature = std.ArrayList(u8).init(arena);
-        try writeFunctionSignature(function, anonymous_signature.writer(), .{ .names = false });
+        var anonymous_signature: std.Io.Writer.Allocating = .init(arena);
+        try writeFunctionSignature(function, &anonymous_signature.writer, .{ .names = false });
 
-        var named_signature = std.ArrayList(u8).init(arena);
-        try writeFunctionSignature(function, named_signature.writer(), .{ .names = true });
+        var named_signature: std.Io.Writer.Allocating = .init(arena);
+        try writeFunctionSignature(function, &named_signature.writer, .{ .names = true });
 
-        try completions.append(.{
+        try completions.append(arena, .{
             .label = function.name,
-            .labelDetails = .{ .description = anonymous_signature.items },
+            .labelDetails = .{ .description = anonymous_signature.written() },
             .kind = .function,
-            .detail = named_signature.items,
+            .detail = named_signature.written(),
             .documentation = try itemDocumentation(arena, function),
         });
     }
 
-    return completions.toOwnedSlice();
+    return completions.toOwnedSlice(arena);
 }
 
 fn itemDocumentation(arena: std.mem.Allocator, item: anytype) !lsp.MarkupContent {
-    var documentation = std.ArrayList(u8).init(arena);
+    var documentation: std.Io.Writer.Allocating = .init(arena);
 
     for (item.description orelse &.{}) |paragraph| {
-        try documentation.appendSlice(paragraph);
-        try documentation.appendSlice("\n\n");
+        try documentation.writer.writeAll(paragraph);
+        try documentation.writer.writeAll("\n\n");
     }
 
     if (item.extensions) |extensions| {
-        try documentation.appendSlice("```glsl\n");
+        try documentation.writer.writeAll("```glsl\n");
         for (extensions) |extension| {
-            try documentation.writer().print("#extension {s} : enable\n", .{extension});
+            try documentation.writer.print("#extension {s} : enable\n", .{extension});
         }
-        try documentation.appendSlice("```\n");
+        try documentation.writer.writeAll("```\n");
     }
 
-    return .{ .kind = .markdown, .value = try documentation.toOwnedSlice() };
+    return .{ .kind = .markdown, .value = documentation.written() };
 }
 
 fn writeVariableSignature(

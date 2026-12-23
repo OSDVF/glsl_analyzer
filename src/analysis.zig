@@ -35,7 +35,9 @@ pub const Type = struct {
     arrays: ?syntax.ListIterator(syntax.Array) = null,
     parameters: ?syntax.ParameterList = null,
 
-    pub fn format(self: @This(), tree: Tree, source: []const u8) std.fmt.Formatter(formatType) {
+    const TypeWithSource = struct { tree: Tree, source: []const u8, type: Type };
+
+    pub fn format(self: @This(), tree: Tree, source: []const u8) std.fmt.Alt(TypeWithSource, formatType) {
         return .{ .data = .{ .tree = tree, .source = source, .type = self } };
     }
 
@@ -44,11 +46,9 @@ pub const Type = struct {
     }
 
     fn formatType(
-        data: struct { tree: Tree, source: []const u8, type: Type },
-        _: anytype,
-        _: anytype,
-        writer: anytype,
-    ) !void {
+        data: TypeWithSource,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         const prettify = @import("format.zig").format;
 
         var first = true;
@@ -168,7 +168,7 @@ fn expectTypeFormat(source: []const u8, types: []const []const u8) !void {
     if (cursors.count() != types.len) return error.InvalidCursorCount;
 
     for (types, cursors.values()) |expected, cursor| {
-        var references = std.ArrayList(Reference).init(allocator);
+        var references = std.array_list.Managed(Reference).init(allocator);
         defer references.deinit();
 
         try findDefinition(allocator, document, cursor.node, &references);
@@ -196,8 +196,8 @@ pub fn findDefinition(
 
     const name = nodeName(tree, node, document.source()) orelse return;
 
-    var symbols = std.ArrayList(Reference).init(arena);
-    defer symbols.deinit();
+    var symbols: std.ArrayList(Reference) = .empty;
+    defer symbols.deinit(arena);
 
     try visibleFields(arena, document, node, &symbols);
     if (symbols.items.len == 0) {
@@ -206,7 +206,7 @@ pub fn findDefinition(
 
     for (symbols.items) |symbol| {
         if (std.mem.eql(u8, name, symbol.name())) {
-            try references.append(symbol);
+            try references.append(arena, symbol);
             const parsed = try symbol.document.parseTree();
             if (!inFileRoot(parsed.tree, symbol.parent_declaration)) break;
         }
@@ -261,15 +261,16 @@ pub fn visibleFields(
         return;
     }
 
-    var name_definitions = std.ArrayList(Reference).init(arena);
+    var name_definitions: std.ArrayList(Reference) = .empty;
     try findDefinition(arena, document, lhs, &name_definitions);
 
-    var references = std.ArrayList(Reference).init(document.workspace.allocator);
-    defer references.deinit();
+    const references_allocator = document.workspace.allocator;
+    var references: std.ArrayList(Reference) = .empty;
+    defer references.deinit(references_allocator);
 
     for (name_definitions.items) |name_definition| {
         references.clearRetainingCapacity();
-        try references.append(name_definition);
+        try references.append(references_allocator, name_definition);
 
         var remaining_iterations: u32 = 16;
 
@@ -308,7 +309,7 @@ pub fn visibleFields(
                 while (variable_iterator.next(tree)) |variable| {
                     const variable_name = variable.get(.name, tree) orelse continue;
                     const variable_identifier = variable_name.getIdentifier(tree) orelse continue;
-                    try symbols.append(.{
+                    try symbols.append(arena, .{
                         .document = reference.document,
                         .node = variable_identifier.node,
                         .parent_declaration = field.node,
@@ -389,7 +390,7 @@ pub const Scope = struct {
         var arena = std.heap.ArenaAllocator.init(options.duplicate_allocator);
         defer arena.deinit();
 
-        try symbols.ensureUnusedCapacity(self.symbols.count());
+        try symbols.ensureUnusedCapacity(arena.allocator(), self.symbols.count());
         for (self.symbols.values()) |*value| {
             defer functions.clearRetainingCapacity();
             defer _ = arena.reset(.retain_capacity);
@@ -411,7 +412,7 @@ pub const Scope = struct {
                     if (result.found_existing) continue;
                 }
 
-                try symbols.append(symbol.reference);
+                try symbols.append(arena.allocator(), symbol.reference);
 
                 // only symbols in global scope can be overloaded
                 if (symbol.scope != 0) break;
@@ -428,20 +429,20 @@ pub const Scope = struct {
         const func = syntax.FunctionDeclaration.tryExtract(tree, decl_node) orelse return null;
         const parameters = func.get(.parameters, tree) orelse return null;
 
-        var signature = std.ArrayList(u8).init(allocator);
+        var signature: std.Io.Writer.Allocating = .init(allocator);
         errdefer signature.deinit();
 
-        try signature.appendSlice("(");
+        try signature.writer.writeAll("(");
 
         var i: usize = 0;
         var iterator = parameters.iterator();
         while (iterator.next(tree)) |parameter| : (i += 1) {
-            if (i != 0) try signature.appendSlice(", ");
+            if (i != 0) try signature.writer.writeAll(", ");
             const typ = parameterType(parameter, tree);
-            try signature.writer().print("{}", .{typ.format(tree, document.source())});
+            try signature.writer.print("{}", .{typ.format(tree, document.source())});
         }
 
-        try signature.appendSlice(")");
+        try signature.writer.writeAll(")");
 
         return try signature.toOwnedSlice();
     }
@@ -460,10 +461,11 @@ pub fn visibleSymbols(
 
     // collect global symbols:
     {
-        var documents = try std.ArrayList(*Document).initCapacity(arena, 8);
-        defer documents.deinit();
+        var documents: std.ArrayList(*Document) = .empty;
+        defer documents.deinit(arena);
+        try documents.ensureTotalCapacity(arena, 8);
 
-        try documents.append(start_document);
+        try documents.append(arena, start_document);
         try findIncludedDocumentsRecursive(arena, &documents);
 
         var documents_reverse = std.mem.reverseIterator(documents.items);
@@ -710,8 +712,8 @@ fn findIncludedDocuments(
                 defer arena.free(uri);
 
                 const included_document = start.workspace.getOrLoadDocument(.{ .uri = uri }) catch |err| {
-                    std.log.err("could not open '{'}': {s}", .{
-                        std.zig.fmtEscapes(uri),
+                    std.log.err("could not open \"{}\": {s}", .{
+                        std.zig.fmtString(uri),
                         @errorName(err),
                     });
                     continue;
@@ -723,7 +725,7 @@ fn findIncludedDocuments(
                         break;
                     }
                 } else {
-                    try documents.append(included_document);
+                    try documents.append(arena, included_document);
                 }
             },
             else => continue,
@@ -949,7 +951,7 @@ fn expectDefinition(
         const usage = cursors.get(case.source) orelse std.debug.panic("invalid cursor: {s}", .{case.source});
         const definition = cursors.get(case.target) orelse std.debug.panic("invalid cursor: {s}", .{case.source});
 
-        var references = std.ArrayList(Reference).init(workspace.allocator);
+        var references = std.array_list.Managed(Reference).init(workspace.allocator);
         defer references.deinit();
         try findDefinition(arena.allocator(), document, usage.node, &references);
 
@@ -1000,7 +1002,7 @@ fn findCursors(document: *Document) !std.StringArrayHashMap(Cursor) {
             }
         } else {
             std.debug.panic("cursor not found: \"{}\"", .{
-                std.zig.fmtEscapes(document.source()[cursor.start..cursor.end]),
+                std.zig.fmtString(document.source()[cursor.start..cursor.end]),
             });
         }
     }

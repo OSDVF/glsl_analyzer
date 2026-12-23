@@ -294,7 +294,7 @@ pub const Tree = struct {
         }
     }
 
-    pub fn format(tree: @This(), source: []const u8) std.fmt.Formatter(formatWithSource) {
+    pub fn format(tree: @This(), source: []const u8) std.fmt.Alt(WithSource, formatWithSource) {
         return .{ .data = .{
             .tree = tree,
             .source = source,
@@ -309,21 +309,11 @@ pub const Tree = struct {
     /// Output the AST in human-readable format
     fn formatWithSource(
         data: WithSource,
-        comptime fmt: []const u8,
-        _: anytype,
-        writer: anytype,
-    ) !void {
-        comptime var with_spans = false;
-
-        if (comptime std.mem.eql(u8, fmt, "..")) {
-            with_spans = true;
-        } else if (fmt.len != 0) {
-            @compileError("expected `{}` or `{..}`");
-        }
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         const Formatter = struct {
             tree: Tree,
-            writer: @TypeOf(writer),
+            writer: *std.Io.Writer,
             source: []const u8,
             indent: usize = 0,
 
@@ -333,27 +323,22 @@ pub const Tree = struct {
                 const node = self.tree.nodes.get(index);
                 const name = @tagName(node.tag);
 
-                try self.writer.writeByteNTimes(' ', indent);
+                try self.writer.splatByteAll(' ', indent);
 
                 if (node.getToken()) |tok| {
                     const text = self.source[tok.start..tok.end];
                     if (std.ascii.isAlphabetic(name[0])) {
                         try self.writer.writeAll(name);
-                        try self.writer.print(" '{'}'", .{std.zig.fmtEscapes(text)});
+                        try self.writer.print(" \"{}\"", .{std.zig.fmtString(text)});
                     } else {
                         try self.writer.writeAll(name);
                     }
-                    if (with_spans) try self.writer.print(" {}..{}", .{ tok.start, tok.end });
                     try self.writer.writeByte('\n');
                 }
 
                 if (node.getRange()) |range| {
                     defer self.indent = indent;
                     try self.writer.writeAll(name);
-                    if (with_spans) {
-                        const span = self.tree.nodeSpan(@intCast(index));
-                        try self.writer.print(" {}..{}", .{ span.start, span.end });
-                    }
                     try self.writer.writeByte('\n');
                     self.indent += 2;
                     for (range.start..range.end) |child| {
@@ -490,7 +475,7 @@ pub const Parser = struct {
             switch (token.tag) {
                 .comment, .preprocessor => {
                     if (self.options.ignored) |ignored| {
-                        self.deferError(ignored.append(token.getToken().?));
+                        self.deferError(ignored.append(self.allocator, token.getToken().?));
                     }
                 },
                 else => {
@@ -536,7 +521,7 @@ pub const Parser = struct {
 
     fn emitDiagnostic(self: *@This(), diagnostic: Diagnostic) void {
         if (self.options.diagnostics) |diagnostics| {
-            self.deferError(diagnostics.append(diagnostic));
+            self.deferError(diagnostics.append(self.allocator, diagnostic));
         }
     }
 
@@ -1067,7 +1052,7 @@ const precedence_level_map = blk: {
 };
 
 pub const infix_operators = blk: {
-    var set = TokenSet.initEmpty();
+    var set = TokenSet.empty;
     for (infix_operator_precedence) |level| for (level) |op| set.insert(op);
     break :blk set;
 };
@@ -1568,7 +1553,7 @@ pub const Tokenizer = struct {
             },
 
             else => {
-                comptime var valid_char = std.StaticBitSet(256).initEmpty();
+                comptime var valid_char = std.StaticBitSet(256).empty;
                 comptime {
                     @setEvalBranchQuota(2000);
                     for (std.ascii.whitespace) |c| valid_char.set(c);
@@ -1626,15 +1611,17 @@ pub const Tokenizer = struct {
 
             const tags = std.meta.tags(Tag);
 
-            var table = std.BoundedArray(struct { []const u8, Tag }, tags.len){};
+            var table: [tags.len]struct { []const u8, Tag } = undefined;
+            var table_len: usize = 0;
 
             for (tags) |tag| {
                 if (stripPrefix(@tagName(tag), "keyword_")) |name| {
-                    table.appendAssumeCapacity(.{ name, tag });
+                    table[table_len] = .{ name, tag };
+                    table_len += 1;
                 }
             }
 
-            break :blk std.StaticStringMap(Tag).initComptime(table.slice());
+            break :blk std.StaticStringMap(Tag).initComptime(table[0..table_len]);
         };
 
         return map.get(identifier) orelse .identifier;
@@ -1847,7 +1834,7 @@ test "parse and write" {
     var tree = try parse(std.testing.allocator, source, .{});
     defer tree.deinit(std.testing.allocator);
 
-    var buffer = std.ArrayList(u8).init(std.testing.allocator);
+    var buffer = std.array_list.Managed(u8).init(std.testing.allocator);
     defer buffer.deinit();
 
     try buffer.writer().print("{}", .{tree.format(source)});
@@ -1881,7 +1868,7 @@ test "parse infix op" {
     var tree = try parse(std.testing.allocator, source, .{});
     defer tree.deinit(std.testing.allocator);
 
-    var buffer = std.ArrayList(u8).init(std.testing.allocator);
+    var buffer = std.array_list.Managed(u8).init(std.testing.allocator);
     defer buffer.deinit();
 
     try buffer.writer().print("{}", .{tree.format(source)});
@@ -1910,7 +1897,7 @@ test "parse logical operator" {
     var tree = try parse(std.testing.allocator, source, .{});
     defer tree.deinit(std.testing.allocator);
 
-    var buffer = std.ArrayList(u8).init(std.testing.allocator);
+    var buffer = std.array_list.Managed(u8).init(std.testing.allocator);
     defer buffer.deinit();
 
     try buffer.writer().print("{}", .{tree.format(source)});
@@ -1971,7 +1958,7 @@ test "parse field selector" {
 }
 
 fn expectParsesOkay(source: []const u8) !void {
-    var diagnostics = std.ArrayList(Diagnostic).init(std.testing.allocator);
+    var diagnostics = std.array_list.Managed(Diagnostic).init(std.testing.allocator);
     defer diagnostics.deinit();
 
     var tree = try parse(std.testing.allocator, source, .{ .diagnostics = &diagnostics });

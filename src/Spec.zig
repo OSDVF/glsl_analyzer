@@ -56,10 +56,11 @@ pub const Function = struct {
 const compressed_bytes = @embedFile("glsl_spec.json.zlib");
 
 pub fn load(allocator: std.mem.Allocator) !@This() {
-    var compressed_stream = std.io.fixedBufferStream(compressed_bytes);
-    var decompress_stream = std.compress.zlib.decompressor(compressed_stream.reader());
+    var compressed_stream: std.Io.Reader = .fixed(compressed_bytes);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress_stream = std.compress.flate.Decompress.init(&compressed_stream, .zlib, &window);
 
-    const bytes = try decompress_stream.reader().readAllAlloc(allocator, 16 << 20);
+    const bytes = try decompress_stream.reader.allocRemaining(allocator, .limited(16 << 20));
 
     var diagnostic = std.json.Diagnostics{};
     var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
@@ -71,7 +72,7 @@ pub fn load(allocator: std.mem.Allocator) !@This() {
             "could not parse GLSL spec: {}:{}: {s}",
             .{ diagnostic.getLine(), diagnostic.getColumn(), @errorName(err) },
         );
-        std.log.err("{?s}", .{util.getJsonErrorContext(diagnostic, bytes)});
+        std.log.err("{s}", .{util.getJsonErrorContext(diagnostic, bytes)});
         return err;
     };
 }
