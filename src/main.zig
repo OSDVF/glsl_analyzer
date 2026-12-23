@@ -47,6 +47,49 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, state: *State, args: cli.Ar
         }
     }
 
+    if (args.format_file) |path| {
+        const source = std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(1 << 30), .of(u8), 0) catch |err| {
+            std.log.err("could not open '{s}': {s}", .{ path, @errorName(err) });
+            return err;
+        };
+        defer allocator.free(source);
+
+        var ignored: std.ArrayList(parse.Token) = .empty;
+        defer ignored.deinit(allocator);
+
+        var diagnostics: std.ArrayList(parse.Diagnostic) = .empty;
+        defer diagnostics.deinit(allocator);
+
+        var tree = try parse.parse(allocator, source, .{
+            .ignored = &ignored,
+            .diagnostics = &diagnostics,
+        });
+        defer tree.deinit(allocator);
+
+        if (diagnostics.items.len != 0) {
+            var stderr_buffer: [4096]u8 = undefined;
+            var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+            for (diagnostics.items) |diagnostic| {
+                const position = diagnostic.position(source);
+                try stderr_writer.interface.print(
+                    "{s}:{}:{}: {s}\n",
+                    .{ path, position.line + 1, position.character + 1, diagnostic.message },
+                );
+            }
+            try stderr_writer.interface.flush();
+            return 1;
+        }
+
+        var stdout_buffer: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
+        try @import("format.zig").format(tree, source, &stdout_writer.interface, .{
+            .ignored = ignored.items,
+        });
+        try stdout_writer.interface.flush();
+
+        return 0;
+    }
+
     if (args.parse_file) |path| {
         const source = std.Io.Dir.cwd().readFileAllocOptions(io, path, allocator, .limited(1 << 30), .of(u8), 0) catch |err| {
             std.log.err("could not open '{s}': {s}", .{ path, @errorName(err) });
@@ -928,7 +971,7 @@ pub const Dispatch = struct {
             parsed.tree,
             document.contents.items,
             &buffer.writer,
-            .{ .ignored = parsed.ignored },
+            .{ .ignored = parsed.ignored, .tab_size = params.value.options.tabSize },
         );
 
         try state.success(request.id, .{

@@ -14,6 +14,7 @@ pub const Arguments = struct {
     dev_mode: ?[]const u8 = null,
     parse_file: ?[]const u8 = null,
     print_ast: bool = false,
+    format_file: ?[]const u8 = null,
 
     pub const ChannelKind = union(enum) {
         stdio: void,
@@ -36,11 +37,12 @@ pub const Arguments = struct {
         \\ -s, --scheme <SCHEME>    Scheme to use for file URL parsing (default file://).
         \\ -r, --allow-reinit       Allow reinitialization of the server. [default: false]
         \\     --dev-mode <PATH>    Enable development mode: redirects stderr to the given path.
+        \\     --format <PATH>      Print formatted file and exit.
         \\     --parse-file <PATH>  Parses the given file, prints diagnostics, then exits.
         \\     --print-ast          Prints the parse tree. Only valid with --parse-file.
         \\
         \\
-    ;
+        ;
 
     fn printHelp() noreturn {
         var buffer: [4096]u8 = undefined;
@@ -92,7 +94,7 @@ pub const Arguments = struct {
             const option = arg[0..option_end];
 
             var value_parser = ValueParser{
-                .args = &args,
+                .args = args,
                 .option = option,
                 .value = if (option_end == arg.len) null else arg[option_end + 1 ..],
             };
@@ -156,6 +158,11 @@ pub const Arguments = struct {
 
             if (isAny(option, &.{"--print-ast"})) {
                 parsed.print_ast = true;
+                continue;
+            }
+
+            if (isAny(option, &.{"--format"})) {
+                parsed.format_file = value_parser.get("PATH");
                 continue;
             }
 
